@@ -93,7 +93,8 @@ import {
   buildFallbackModels,
   createRetryableWrap,
   readRetryPolicy,
-  recoverableModelTransportFailure
+  recoverableModelTransportFailure,
+  resolveModelRetryPolicy
 } from './runtime/aiSdk'
 import { skillService } from './skills/SkillService'
 import type { AiStreamSource } from './streamManager'
@@ -186,36 +187,20 @@ function sourceSnapshotForAssistant(assistant: Assistant | undefined): SourceSna
     : undefined
 }
 
-function resolveTextRetryPolicy(
-  configured: ReturnType<typeof readRetryPolicy>,
-  requestMaxRetries: number | undefined,
-  hasApiKeyFallbacks: boolean
-): ReturnType<typeof readRetryPolicy> {
-  if (configured.enabled || !hasApiKeyFallbacks || requestMaxRetries === undefined || requestMaxRetries <= 0) {
-    return configured
-  }
-  return { ...configured, enabled: true, maxAttempts: Math.max(1, Math.trunc(requestMaxRetries)), fallbackModelIds: [] }
-}
-
 function createCallerRetryWrap(
   maxRetries: number | undefined,
+  repairRejectedRequest: boolean | undefined,
   onRetryEvent?: Parameters<typeof createRetryableWrap>[0]['onRetryEvent'],
-  callerHandlesTransportRetry?: boolean
+  handlesTransportRetry?: boolean
 ): ReturnType<typeof createRetryableWrap> {
-  if (maxRetries === undefined || maxRetries <= 0) return undefined
-  return createRetryableWrap({
-    retryPolicy: {
-      ...readRetryPolicy(),
-      enabled: true,
-      maxAttempts: Math.max(1, Math.trunc(maxRetries)),
-      fallbackModelIds: []
-    },
-    fallbacks: [],
-    onRetryEvent,
-    shouldRetryError: callerHandlesTransportRetry
-      ? (error) => recoverableModelTransportFailure(error) === undefined
-      : undefined
+  if (!(maxRetries !== undefined && maxRetries > 0) && !repairRejectedRequest) return undefined
+  const policy = resolveModelRetryPolicy(readRetryPolicy(), {
+    owner: 'caller',
+    maxRetries,
+    repairRejectedRequest,
+    handlesTransportRetry
   })
+  return createRetryableWrap({ ...policy, fallbacks: [], onRetryEvent })
 }
 
 function createCaptureContext(input: {
@@ -767,6 +752,7 @@ export class AiService extends BaseService {
       request.contextOwner === 'caller'
         ? createCallerRetryWrap(
             request.requestOptions?.maxRetries,
+            request.repairRejectedRequest,
             (event) => agentRef.current?.write({ type: 'data-retry', id: 'retry', data: event }),
             !!reportTransportFailure
           )
@@ -787,16 +773,17 @@ export class AiService extends BaseService {
             request.usageContext?.recordInvocation
           )
       })
-      const retryPolicy = resolveTextRetryPolicy(
-        readRetryPolicy(),
-        request.requestOptions?.maxRetries,
-        apiKeyFallbacks.length > 0
-      )
+      const { retryPolicy, requestRepairRetries } = resolveModelRetryPolicy(readRetryPolicy(), {
+        owner: 'chat',
+        maxRetries: request.requestOptions?.maxRetries,
+        hasApiKeyFallbacks: apiKeyFallbacks.length > 0
+      })
       if (retryPolicy.enabled || apiKeyFallbacks.length > 0) sdkMaxRetries = 0
       wrapModel = createRetryableWrap({
         primaryReplayRouteId,
         apiKeyFallbacks,
         retryPolicy,
+        requestRepairRetries,
         diagnosticContext: {
           chatId: request.conversation.topicId,
           messageId: request.messageId,
@@ -838,7 +825,7 @@ export class AiService extends BaseService {
     } else if (request.contextOwner !== 'caller') {
       wrapModel = createRetryableWrap({
         primaryReplayRouteId,
-        retryPolicy: { ...readRetryPolicy(), enabled: false },
+        ...resolveModelRetryPolicy(readRetryPolicy(), { owner: 'chat', maxRetries: 0 }),
         fallbacks: []
       })
     }
@@ -999,7 +986,9 @@ export class AiService extends BaseService {
 
     // An explicit per-request `maxRetries: 0` disables retry for this request.
     let wrapModel =
-      request.contextOwner === 'caller' ? createCallerRetryWrap(request.requestOptions?.maxRetries) : undefined
+      request.contextOwner === 'caller'
+        ? createCallerRetryWrap(request.requestOptions?.maxRetries, request.repairRejectedRequest)
+        : undefined
     let sdkMaxRetries = wrapModel ? 0 : options.maxRetries
     if (request.contextOwner !== 'caller' && request.requestOptions?.maxRetries !== 0) {
       const apiKeyFallbacks = buildApiKeyFallbackModels({
@@ -1015,16 +1004,17 @@ export class AiService extends BaseService {
             createAiUsageCaptureContext({ ...usageContext(), credentialReceipt: fallbackReceipt })
           )
       })
-      const retryPolicy = resolveTextRetryPolicy(
-        readRetryPolicy(),
-        request.requestOptions?.maxRetries,
-        apiKeyFallbacks.length > 0
-      )
+      const { retryPolicy, requestRepairRetries } = resolveModelRetryPolicy(readRetryPolicy(), {
+        owner: 'chat',
+        maxRetries: request.requestOptions?.maxRetries,
+        hasApiKeyFallbacks: apiKeyFallbacks.length > 0
+      })
       if (retryPolicy.enabled || apiKeyFallbacks.length > 0) sdkMaxRetries = 0
       wrapModel = createRetryableWrap({
         primaryReplayRouteId,
         apiKeyFallbacks,
         retryPolicy,
+        requestRepairRetries,
         diagnosticContext: { assistantId: request.assistantId },
         fallbacks: buildFallbackModels({
           request,
@@ -1059,7 +1049,7 @@ export class AiService extends BaseService {
     if (request.contextOwner !== 'caller' && request.requestOptions?.maxRetries === 0) {
       wrapModel = createRetryableWrap({
         primaryReplayRouteId,
-        retryPolicy: { ...readRetryPolicy(), enabled: false },
+        ...resolveModelRetryPolicy(readRetryPolicy(), { owner: 'chat', maxRetries: 0 }),
         fallbacks: []
       })
     }
