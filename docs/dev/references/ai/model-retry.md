@@ -2,6 +2,7 @@
 description: User-configurable same-model retry plus fallback models via ai-retry wrapModel, driven by chat.retry.* preferences
 sources:
   - src/main/ai/runtime/aiSdk/retry
+  - src/main/ai/provider/deepseekOutputBudget.ts
   - src/renderer/pages/settings/ModelSettings/ModelSettings.tsx
 ---
 
@@ -33,6 +34,10 @@ After key failover, the replacement credential shares its attempt count across
 budget reduction and transient retry. Pre-content stream errors use the options
 that opened the failing stream, including any preceding reduction.
 
+If the official DeepSeek Chat Completions endpoint rejects an SDK-managed
+`max_tokens` value above the unsigned 32-bit range for `deepseek-flash`,
+the provider repair reads the output token ceiling from the model registry.
+
 For Chat Completions, a compatible host can reject the optional
 `stream_options.include_usage` field. Chat and trusted desktop Work calls
 retry once without `stream_options` when the serialized request contained the
@@ -61,7 +66,7 @@ AiService.streamText/generateText
 | `chat.retry.enabled` | `false` | Enables transient chat retry, cross-model fallback, and the embedding/rerank retry policy; API-key failover remains independent |
 | `chat.retry.max_attempts` | `3` | Retry count, normalized to the integer range 1–10 at the request boundary |
 | `chat.retry.backoff_enabled` | `true` | Exponential backoff (2s, 4s, 8s… with the library's attempt-count exponent) |
-| `chat.retry.fallback_model_ids` | `[]` | `UniqueModelId[]` tried in order after same-model retry is exhausted |
+| `chat.retry.fallback_model_ids` | `[]` | `UniqueModelId[]` tried in order after same-model retry is exhausted; only the first 5 entries are used |
 
 Settings UI lives in `src/renderer/pages/settings/ModelSettings/ModelSettings.tsx`
 (toggle + max attempts + backoff + multi-model picker via `ModelSelector`
@@ -152,6 +157,11 @@ resolved model right before constructing the `ToolLoopAgent`.
 > handle the request shape. Per-fallback tools/system without a separate
 > `buildAgentParams` recompute would need the context-driven feature refactor
 > tracked in #16197.
+>
+> **Exception:** GPT-6.2+ OpenAI Responses fallbacks that send the system prompt
+> as a `developer` message rewrite the leading system turn to their own assembled
+> prompt (`withFallbackSystemPrompt`). Every other fallback keeps the primary's,
+> including OpenAI Codex OAuth, which sends top-level `instructions`.
 
 The `wrapModel` hook input is typed `LanguageModelV3` on purpose. The plugin
 engine validates the resolved value at its public `resolveModel` boundary
@@ -232,6 +242,11 @@ An explicit zero keeps HTTP gateway requests outside the wrapper.
 
 ## Limitations
 
+- **Bounded fan-out:** one failed call issues at most `max_attempts + 1` same-model
+  attempts plus one attempt per configured fallback, and `readRetryPolicy`
+  truncates the fallback list to `MAX_RETRY_FALLBACK_MODELS` (5, shared with the
+  settings selector). API-key failover stays one attempt per remaining enabled
+  key and is not covered by this cap.
 - **Streaming:** retries/fallbacks only apply before the first content chunk
   is emitted. Once content streams, the response is committed to the current
   model; mid-stream errors surface as stream errors (existing behavior).
@@ -241,6 +256,8 @@ An explicit zero keeps HTTP gateway requests outside the wrapper.
 
 ## Tests
 
+- `src/main/ai/runtime/aiSdk/retry/__tests__/retryPolicy.test.ts` —
+  attempt normalization and the fallback-list cap.
 - `src/main/ai/runtime/aiSdk/retry/__tests__/createRetryableWrap.test.ts` —
   same-model retry ordering, ordered fallback, lazy/memoized resolution,
   retry events and settlement, and original error preservation.
