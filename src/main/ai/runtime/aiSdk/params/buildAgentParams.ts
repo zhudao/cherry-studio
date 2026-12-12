@@ -46,7 +46,12 @@ import { getWebSearchFallbackProviderIds, resolveReadyWebSearchProvider } from '
 import { resolveRequestContextSettings } from '../../../contextBuild/resolveRequestContextSettings'
 import type { FileAttachmentRef } from '../../../messages/attachmentTypes'
 import { collectRetainedContext, type RetainedContext } from '../../../messages/retainedContext'
-import { applyHttpTrace, type AgentRuntimeTraceContext } from '../../../observability'
+import {
+  applyHttpTrace,
+  type AgentRuntimeTraceContext,
+  type ProviderExchangeAttempt,
+  resolveHttpTraceAttempt
+} from '../../../observability'
 import type { ServingCredentialReceipt } from '../../../provider/credential'
 import { resolveAiSdkProviderId, resolveEffectiveEndpoint } from '../../../provider/endpoint'
 import { resolveSdkConfig } from '../../../provider/sdkConfig'
@@ -107,6 +112,7 @@ const NO_WEB_TOOL_ROUTES: WebToolRoutes = { webSearch: 'none', webFetch: 'none' 
 
 export interface BuildAgentParamsInput {
   traceContext?: AgentRuntimeTraceContext
+  providerExchangeAttempt?: ProviderExchangeAttempt
   request: AiChatRequest & {
     system?: string
     messageId?: string
@@ -156,6 +162,13 @@ export async function buildAgentParams(input: BuildAgentParamsInput): Promise<Bu
   )
   const replayRouteId = getReplayRouteId(provider.id, resolvedEndpoint.endpointType, sdkConfig)
   applyHttpTrace(sdkConfig.providerSettings, {
+    attempt: request.utilityTask
+      ? undefined
+      : resolveHttpTraceAttempt(
+          input.providerExchangeAttempt?.topicId ?? request.conversation.topicId,
+          input.providerExchangeAttempt?.messageId ?? request.messageId,
+          input.providerExchangeAttempt
+        ),
     topicId: input.traceContext?.topicId ?? request.conversation.topicId,
     modelName: model.name ?? model.id
   })
@@ -914,6 +927,7 @@ function buildAgentOptions(
             modelId: sdkConfig.modelId,
             headers,
             signal: scope.signal,
+            retryInvalidOutput: maxRetries !== 0,
             getUsagePlugins: getRepairUsagePlugins
           })
   }
@@ -992,10 +1006,10 @@ export function composeStopWhen(
 export function resolveToolCallLimit(assistant: Assistant | undefined): number {
   if (!assistant) return SDK_DEFAULT_STEP_COUNT
 
-  // "Limit disabled" still needs a step cap: the tool loop is the request multiplier, so it
-  // falls back to the SDK default instead of the (much larger) configured maximum.
   const enableMaxToolCalls = assistant.settings?.enableMaxToolCalls ?? DEFAULT_ASSISTANT_SETTINGS.enableMaxToolCalls
-  if (!enableMaxToolCalls) return SDK_DEFAULT_STEP_COUNT
+  if (!enableMaxToolCalls) {
+    return DEFAULT_ASSISTANT_SETTINGS.maxToolCalls
+  }
   const raw = assistant.settings?.maxToolCalls
   const valid = raw !== undefined && raw >= MIN_TOOL_CALLS && raw <= MAX_TOOL_CALLS
   return valid ? raw : DEFAULT_ASSISTANT_SETTINGS.maxToolCalls

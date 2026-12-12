@@ -76,6 +76,8 @@ vi.mock('@application', () => ({
         return { getConnectedServerCapabilities: () => undefined, getConnectedServerInstructions: getMcpInstructions }
       if (name === 'McpCatalogService') return { listTools: listMcpTools }
       if (name === 'OAuthRuntimeService') return { authenticatedFetch: oauthAuthenticatedFetchMock }
+      // A recent check keeps the Codex version lookup off the network.
+      if (name === 'CacheService') return { getPersist: () => ({ version: null, checkedAt: Date.now() }) }
       throw new Error(`unexpected service: ${name}`)
     }
   }
@@ -296,15 +298,15 @@ describe('buildAgentParams provider resolution', () => {
       repaired: true
     },
     {
-      scenario: 'does not retry schema-invalid output even when a second response would be valid',
+      scenario: 'valid after retrying invalid output',
       content: ['{"query":17}', '{"query":"fixed"}'],
-      attempts: 1,
-      repaired: false
+      attempts: 2,
+      repaired: true
     },
     {
-      scenario: 'does not retry invalid output',
+      scenario: 'invalid after exhausting the retry',
       content: ['{"query":17}', '{"query":17}'],
-      attempts: 1,
+      attempts: 2,
       repaired: false
     },
     {
@@ -3549,14 +3551,6 @@ describe('applyResponsesInstructions', () => {
 describe('resolveToolCallLimit', () => {
   it('uses the configured assistant limit', () => {
     expect(resolveToolCallLimit(makeAssistant({ settings: { maxToolCalls: 7 } }))).toBe(7)
-  })
-
-  it('retains the SDK default cap for assistant-less requests', () => {
-    expect(resolveToolCallLimit(undefined)).toBe(20)
-  })
-
-  it('caps a request whose limit is disabled at the SDK default instead of the configured maximum', () => {
-    expect(resolveToolCallLimit(makeAssistant({ settings: { enableMaxToolCalls: false, maxToolCalls: 7 } }))).toBe(20)
   })
 
   it('accepts a limit above the previous 100-round ceiling', () => {

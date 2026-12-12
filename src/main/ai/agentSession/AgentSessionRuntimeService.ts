@@ -89,8 +89,8 @@ import {
   getLocalAgentPreset,
   getLocalAgentProtocol,
   getLocalPermissionChoice,
-  getLocalRuntimeCapabilities,
   getLocalSessionPermission,
+  isAcpLocalAgentProtocol,
   localAgentModelConfig,
   supportsPresetSubscriptionUsage,
   type LocalAgentRuntime,
@@ -124,6 +124,11 @@ import type { ReasoningEffortOption } from '@shared/types/aiSdk'
 
 import { prepareAgentConfigApproval } from '../agents/agentConfigTool'
 import { applyTurnInputAttributes, deriveRootSpanId, startAiChildTurnSpan } from '../observability'
+import {
+  beginProviderExchangeAttempt,
+  findProviderExchangeAttempt,
+  finishProviderExchangeAttempt
+} from '../observability'
 import { LocalAgentSessionRestoreError } from '../runtime/LocalAgentSessionRestoreError'
 import { buildLocalIdleSessionView } from '../runtime/LocalRuntimeDriver'
 import { recoverDurableReplies } from '../runtime/piDurable/recoverDurableReplies'
@@ -1192,7 +1197,16 @@ export class AgentSessionRuntimeService extends BaseService {
     return {
       agentSessionId: sessionId,
       traceContext: this.sessionTraceContext(entry, turn?.modelId),
-      ...(turn ? { assistantMessageId: turn.runId } : {}),
+      ...(turn
+        ? {
+            assistantMessageId: turn.runId,
+            providerExchangeAttempt: beginProviderExchangeAttempt(
+              buildAgentSessionTopicId(sessionId),
+              turn.runId,
+              turn.turnId
+            )
+          }
+        : {}),
       source:
         sourceSnapshotFromMessageSnapshot(turn?.messageSnapshot ?? entry.messageSnapshot) ??
         (entry.messageSnapshot ? null : this.captureUsageSource(entry.agentId)),
@@ -1498,12 +1512,7 @@ export class AgentSessionRuntimeService extends BaseService {
     if (this.isShuttingDown || this.isWriteQuiesced) return
     const session = agentSessionService.getConversationById(sessionId, { excludeTaskSessions: true })
     const config = this.localConfigForSession(sessionId, session.agentId)
-    if (
-      !session.workspace?.path ||
-      !config?.enabled ||
-      !getLocalRuntimeCapabilities(config.presetId).requiresActiveSessionLease
-    )
-      return
+    if (!session.workspace?.path || !config?.enabled || !isAcpLocalAgentProtocol(config.presetId)) return
 
     if (this.interactiveLocalSessions.get(windowId) !== sessionId) {
       this.releaseLocalSessionInterest(windowId)
@@ -1894,6 +1903,10 @@ export class AgentSessionRuntimeService extends BaseService {
     const isRowRoll =
       entry.runtimeState.execution.kind === 'run-handoff' && entry.runtimeState.execution.source.turn === completedTurn
     this.applyRuntimeStateEvent(entry, { type: 'turn-terminal', turn: completedTurn, status })
+    const exchangeAttempt = findProviderExchangeAttempt(buildAgentSessionTopicId(sessionId), completedTurn.runId)
+    if (exchangeAttempt?.executionId === completedTurn.turnId) {
+      finishProviderExchangeAttempt(exchangeAttempt, status === 'error')
+    }
     if (status === 'success' && !isRowRoll) this.startPromptPrediction(entry)
     const terminal: AgentSessionTurnTerminalEvent = {
       sessionId,
@@ -4356,6 +4369,8 @@ export class AgentSessionRuntimeService extends BaseService {
       if (
         turn &&
         (request.providerMetadata?.cherry?.commandPolicy !== undefined ||
+          request.providerMetadata?.cherry?.approval !== undefined ||
+          request.providerMetadata?.cherry?.canonicalTool !== undefined ||
           (!hasBufferedInput &&
             !turn.activeToolIds.has(request.toolCallId) &&
             !turn.projection?.toolCallMessageId(request.toolCallId)))
@@ -4735,7 +4750,9 @@ export class AgentSessionRuntimeService extends BaseService {
     const { status } = terminal
     const row = agentSessionMessageService.getSessionMessage(entry.sessionId, replyId)
     const parts = projection.parts(replyId) ?? row.data.parts ?? []
+    const traceAttempt = findProviderExchangeAttempt(buildAgentSessionTopicId(entry.sessionId), replyId)
     const error = terminal.status === 'error' ? serializeError(terminal.error) : undefined
+    if (error && traceAttempt) error.traceAttemptId = traceAttempt.reference
     const message: CherryUIMessage = {
       id: replyId,
       role: 'assistant',
@@ -4763,6 +4780,7 @@ export class AgentSessionRuntimeService extends BaseService {
         entry.usageAttribution?.flush(replyId)
       }
     }).persistAssistant({ finalMessage: projection.prepare(message, status), status })
+    finishProviderExchangeAttempt(traceAttempt, status === 'error')
     this._onTurnTerminal.fire({ sessionId: entry.sessionId, assistantMessageId: replyId, status, boundary: 'turn' })
   }
 

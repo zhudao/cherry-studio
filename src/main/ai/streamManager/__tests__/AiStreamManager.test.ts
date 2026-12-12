@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 
 import { mockMainLoggerService } from '@test-mocks/MainLoggerService'
 import { APICallError, readUIMessageStream, type UIMessageChunk } from 'ai'
+import Database from 'better-sqlite3'
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AiService } from '@main/ai/AiService'
@@ -347,6 +348,46 @@ describe('AiStreamManager', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('keeps the exchange that requested approval when the resumed turn fails before a provider call', async () => {
+    const { createHttpTraceFetch, resolveHttpTraceAttempt, readFailedHttpTrace } =
+      await import('@main/ai/observability')
+    const topicId = 'approval-trace'
+    const messageId = 'same-reply'
+    const modelId = 'provider::model'
+    const request = { ...req(topicId), messageId }
+    const before = new FakeListener('before-approval')
+    const after = new FakeListener('after-approval')
+    const feed = controlledStream()
+    mockStreamText.mockImplementationOnce(async () => {
+      const attempt = resolveHttpTraceAttempt(topicId, messageId)
+      const fetch = createHttpTraceFetch(async () => new Response('approval tool call'), { topicId, attempt })
+      await (await fetch('https://provider.test/chat', { method: 'POST', body: 'before approval' })).text()
+      return feed.stream
+    })
+    mockStreamText.mockRejectedValueOnce(new Error('failed before calling provider'))
+
+    startSingle(mgr, { topicId, modelId, request, listeners: [before], isPersistentConversation: true })
+    mgr.onChunk(topicId, modelId, { type: 'tool-approval-request', toolCallId: 'write', approvalId: 'confirm' })
+    feed.close()
+    await vi.waitFor(() => expect(mgr.inspect(topicId)?.status).toBe('awaiting-approval'))
+    await vi.waitFor(() => expect(before.doneResults).toHaveLength(1))
+
+    mgr.send({
+      topicId,
+      models: [{ modelId, request }],
+      listeners: [after],
+      isPersistentConversation: true,
+      resumeApproval: true
+    })
+    await vi.waitFor(() => expect(after.errorResults).toHaveLength(1))
+    const id = after.errorResults[0].error.traceAttemptId
+    assert(typeof id === 'string')
+    expect(readFailedHttpTrace(topicId, messageId, id)?.spans[0]).toMatchObject({
+      request: { body: 'before approval' },
+      response: { body: 'approval tool call' }
+    })
   })
 
   // The projection terminal must follow the archive barrier and contain the SDK's final accumulated text.
@@ -4433,6 +4474,37 @@ describe('AiStreamManager', () => {
         i18nKey: 'missing_finish_reason',
         providerId: 'provider-a',
         modelId: 'model-a',
+        streamStage: 'response-stream'
+      })
+    })
+
+    it('keeps a local SQLite cause when the stream also reports a generic error chunk', async () => {
+      vi.useRealTimers()
+      const cause = new Database.SqliteError('no such column: "created_at"', 'SQLITE_ERROR')
+      let sentError = false
+      mockStreamText.mockResolvedValueOnce(
+        new ReadableStream({
+          pull(controller) {
+            if (sentError) controller.error(new Error('Failed query: private SQL and values', { cause }))
+            else {
+              sentError = true
+              controller.enqueue({ type: 'error', errorText: 'Response interrupted' })
+            }
+          }
+        })
+      )
+      const listener = new FakeListener('l:a')
+      startSingle(mgr, {
+        topicId: 'a',
+        modelId: 'provider-a::model-a',
+        request: req('a'),
+        listeners: [listener]
+      })
+
+      await vi.waitFor(() => expect(listener.errorResults).toHaveLength(1))
+      expect(listener.errorResults[0].error).toMatchObject({
+        message: '[SQLITE_ERROR] no such column: "created_at"',
+        errorSource: 'local',
         streamStage: 'response-stream'
       })
     })
