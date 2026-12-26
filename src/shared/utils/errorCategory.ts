@@ -589,6 +589,11 @@ export interface ErrorCategoryInput {
   finishReason?: string
 }
 
+// A retry or stream wrapper can precede the diagnostic. The remaining text is raw tool input.
+export function getToolArgumentParseDiagnostic(text: string): string | undefined {
+  return /invalid input for tool [a-z0-9_.-]+: json parsing failed(?=:)/iu.exec(text)?.[0]
+}
+
 export function classifyErrorCategory({ text, codes, status, finishReason }: ErrorCategoryInput): ErrorCategory {
   switch (finishReason?.toLowerCase()) {
     case 'content-filter':
@@ -608,13 +613,7 @@ export function classifyErrorCategory({ text, codes, status, finishReason }: Err
   const rawCodes = (codes ?? '').toLowerCase()
   const msg = rawCodes ? (rawText ? `${rawText}\n${rawCodes}` : rawCodes) : rawText
 
-  // The SDK includes the tool input after this prefix, where arbitrary text can resemble other errors
-  // (e.g. a truncated AskUserQuestion payload containing "connection reset"). Match the diagnostic
-  // anywhere: diagnostics may wrap it with a localized stream banner ("响应传输中断… (Invalid input…)")
-  // or an AI SDK RetryError prefix ("Failed after N attempts. Last error: Invalid input…").
-  // Keeping this before transport branches distinguishes truncated tool output from a network
-  // interruption (#25401).
-  if (status === undefined && /invalid input for tool [^\r\n]+?: json parsing failed:/u.test(msg)) {
+  if (status === undefined && getToolArgumentParseDiagnostic(msg)) {
     return 'parse'
   }
 
@@ -701,7 +700,11 @@ export function classifyErrorCategory({ text, codes, status, finishReason }: Err
     return 'rate_limit'
   }
 
-  // oMLX and local runtimes (node-llama-cpp / llama.cpp) can fail when available VRAM or RAM is exhausted.
+  /**
+   * @quirk omlx-prefill-memory-safety-wording: oMLX memory-margin errors look like content blocks
+   * @why Upstream oMLX wording includes "safety", tripping content-policy classifiers if unmatched
+   * @revisit oMLX returns a distinct HTTP status or stops using "safety" in capacity diagnostics
+   */
   if (
     (status === undefined || status === 400) &&
     (msg.includes('omlx prefill memory guard rejected this prompt:') ||
