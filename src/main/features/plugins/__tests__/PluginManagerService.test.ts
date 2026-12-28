@@ -27,6 +27,7 @@ import { pluginHandlers } from '@main/ipc/handlers/plugin'
 import { builtinPluginState } from '@main/services/plugins/builtinPluginState'
 import { PluginRegistryService } from '@main/services/plugins/PluginRegistryService'
 import * as registerBuiltinPlugins from '@main/services/plugins/registerBuiltinPlugins'
+import * as remoteFetch from '@main/utils/remoteFetch'
 import { resolvePluginSkillFolderName } from '@main/utils/skillNaming'
 import type { McpServer } from '@shared/data/types/mcpServer'
 import { pluginRequestSchemas } from '@shared/ipc/schemas/plugin'
@@ -51,6 +52,14 @@ function writeFile(baseDir: string, relPath: string, content: string): void {
   const full = path.join(baseDir, relPath)
   fs.mkdirSync(path.dirname(full), { recursive: true })
   fs.writeFileSync(full, content, 'utf-8')
+}
+
+async function createSkillsZip(...skillNames: string[]): Promise<Buffer> {
+  const zip = new JSZip()
+  for (const name of skillNames) {
+    zip.file(`skills/${name}/SKILL.md`, `---\nname: ${name}\ndescription: Use ${name}\n---\n# ${name}\n`)
+  }
+  return zip.generateAsync({ type: 'nodebuffer' })
 }
 
 function createSamplePackage(
@@ -234,6 +243,68 @@ describe('PluginManagerService (SQLite integration)', () => {
     const confirm = () => manager.confirmOfficialInstall(preview.previewId, 'first', preview.capabilityDigest)
     return { ...fixture, preview, confirm }
   }
+
+  it('requires both install consent and host approval of these exact Worker bytes on each activation', async () => {
+    const worker = 'throw new Error("Main must never run the Worker")'
+    const { client, id } = await officialFixture({
+      worker,
+      server: `
+        import { defineServerPlugin } from '@cherrystudio/plugin-sdk/server'
+        export default defineServerPlugin({ id:'cherry.github', version:'1.0.0', setup(ctx) {
+          ctx.registerSurfaces({
+            declaration: { summary: {id:'list',label:'List'}, routes:[{id:'detail',label:'Detail'}] },
+            identity: async () => 'account',
+            read: async () => ({summary:{elements:[{type:'Text',id:'title',props:{text:'Fallback'}}]},
+                                viewProps:{summary:{items:[42]}}, actions:[]})
+          })
+        } })
+      `
+    })
+    let approval: { pluginId: string; digest: string } | undefined
+    manager.configureOfficialPlugins(client(), (pkg, signal, generation) =>
+      prepareOfficialServer(pkg, signal, generation, approval)
+    )
+    await manager.refreshOfficialCatalog()
+    const preview = await manager.previewOfficialInstall(id, '1.0.0', 'first')
+    expect(preview.hostAccess).toContain('ui.worker')
+    await manager.confirmOfficialInstall(preview.previewId, 'first', preview.capabilityDigest)
+    expect(await manager.readUiManifest(id)).toBeNull()
+    const grant = { pluginId: id, digest: preview.digest }
+    for (approval of [
+      undefined,
+      { ...grant, digest: 'b'.repeat(128) },
+      { ...grant, pluginId: 'cherry.other' },
+      grant
+    ]) {
+      const { generation } = await manager.setEnabled(id, true)
+      const manifest = await manager.readUiManifest(id)
+      expect(manifest).toMatchObject({ kind: 'surfaces', generation, declaration: { summary: { id: 'list' } } })
+      const publication = registry.getSurfaces(id, generation)!
+      const reading = await publication.read(
+        { windowId: 'first', instance: 'view' },
+        {
+          sessionId: 's',
+          workspaceId: null,
+          workspacePath: null,
+          environmentId: null,
+          locale: 'en-us'
+        },
+        new AbortController().signal
+      )
+      expect(reading.summary?.elements[0].props).toMatchObject({ text: 'Fallback' })
+      if (approval === grant) {
+        expect(manifest).toMatchObject({
+          workers: { protocol: 1, digest: preview.digest, summary: { id: 'list', source: worker } }
+        })
+        expect(reading.viewProps?.summary).toEqual({ items: [42] })
+      } else {
+        expect(manifest).not.toHaveProperty('workers.summary')
+        expect(reading.viewProps).toBeUndefined()
+      }
+      await manager.setEnabled(id, false)
+      expect(await manager.readUiManifest(id)).toBeNull()
+    }
+  })
 
   it('loads the signed server only after enable and publishes the same generation on every retry', async () => {
     const fixture = await officialFixture({
@@ -1561,6 +1632,90 @@ describe('PluginManagerService (SQLite integration)', () => {
     }
   )
 
+  it('installs same-ref GitHub archives from different repositories as separate plugins', async () => {
+    const anthropicsUrl = 'https://github.com/anthropics/skills/archive/refs/heads/main.zip'
+    const vercelUrl = 'https://github.com/vercel-labs/agent-skills/archive/refs/heads/main.zip'
+    const archives = new Map([
+      [anthropicsUrl, await createSkillsZip('docx', 'pdf')],
+      [vercelUrl, await createSkillsZip('react-best-practices', 'web-design-guidelines')]
+    ])
+    vi.spyOn(remoteFetch, 'fetchRemoteFile').mockImplementation(async (url, destination) => {
+      const zip = archives.get(url)
+      if (!zip) throw new Error(`Unexpected fetchRemoteFile URL: ${url}`)
+      await fs.promises.writeFile(destination, zip)
+    })
+
+    const first = await manager.previewInstall({ kind: 'url', target: anthropicsUrl }, 'win-1')
+    await manager.confirmInstall(first.previewId, 'win-1')
+    const second = await manager.previewInstall({ kind: 'url', target: vercelUrl }, 'win-1')
+    expect(second.isUpgrade).toBe(false)
+    expect(second.pluginId).not.toBe(first.pluginId)
+    await manager.confirmInstall(second.previewId, 'win-1')
+
+    const catalog = await manager.listCatalog()
+    expect(catalog).toHaveLength(2)
+    const anthropics = catalog.find((entry) => entry.sourceUrl === anthropicsUrl)
+    const vercel = catalog.find((entry) => entry.sourceUrl === vercelUrl)
+    expect(anthropics?.id).toBe(first.pluginId)
+    expect(anthropics?.skills.map((skill) => skill.id).sort()).toEqual(['docx', 'pdf'])
+    expect(vercel?.id).toBe(second.pluginId)
+    expect(vercel?.skills.map((skill) => skill.id).sort()).toEqual(['react-best-practices', 'web-design-guidelines'])
+
+    const repeat = await manager.previewInstall({ kind: 'url', target: anthropicsUrl }, 'win-1')
+    expect(repeat.pluginId).toBe(first.pluginId)
+    expect(repeat.isUpgrade).toBe(true)
+    await manager.confirmInstall(repeat.previewId, 'win-1')
+    expect(await manager.listCatalog()).toHaveLength(2)
+  })
+
+  it('upgrades a GitHub attachment when the filename uses an equivalent percent escape', async () => {
+    const plainUrl = 'https://github.com/user-attachments/files/12345678/skillforge-skills-0.2.1.zip'
+    const escapedUrl = 'https://github.com/user-attachments/files/12345678/skillforge%2Dskills-0.2.1.zip'
+    const zip = await createSkillsZip('review', 'format')
+    const downloadSpy = vi.spyOn(remoteFetch, 'fetchRemoteFile').mockImplementation(async (_url, destination) => {
+      await fs.promises.writeFile(destination, zip)
+    })
+
+    const first = await manager.previewInstall({ kind: 'url', target: plainUrl }, 'win-1')
+    await manager.confirmInstall(first.previewId, 'win-1')
+    const second = await manager.previewInstall({ kind: 'url', target: escapedUrl }, 'win-1')
+    expect(second.pluginId).toBe(first.pluginId)
+    expect(second.isUpgrade).toBe(true)
+    await manager.confirmInstall(second.previewId, 'win-1')
+
+    expect(await manager.listCatalog()).toMatchObject([{ id: first.pluginId, sourceUrl: escapedUrl }])
+    expect(downloadSpy.mock.calls.map(([url]) => url)).toEqual([plainUrl, escapedUrl])
+  })
+
+  it('treats percent-encoded equivalent GitHub archive paths as upgrades of the same plugin', async () => {
+    const plainUrl = 'https://github.com/vercel-labs/agent-skills/archive/refs/heads/main.zip'
+    const encodedRepoUrl = 'https://github.com/vercel-labs/agent%2Dskills/archive/refs/heads/main.zip'
+    const encodedArchiveUrl = 'https://github.com/vercel-labs/agent-skills/%61rchive/refs/heads/main.zip'
+    const zip = await createSkillsZip('react-best-practices', 'web-design-guidelines')
+    const downloadSpy = vi.spyOn(remoteFetch, 'fetchRemoteFile').mockImplementation(async (_url, destination) => {
+      await fs.promises.writeFile(destination, zip)
+    })
+
+    const first = await manager.previewInstall({ kind: 'url', target: plainUrl }, 'win-1')
+    expect(first.pluginId).not.toBe('main')
+    await manager.confirmInstall(first.previewId, 'win-1')
+
+    const second = await manager.previewInstall({ kind: 'url', target: encodedRepoUrl }, 'win-1')
+    expect(second.pluginId).toBe(first.pluginId)
+    expect(second.isUpgrade).toBe(true)
+    await manager.confirmInstall(second.previewId, 'win-1')
+
+    const third = await manager.previewInstall({ kind: 'url', target: encodedArchiveUrl }, 'win-1')
+    expect(third.pluginId).toBe(first.pluginId)
+    expect(third.isUpgrade).toBe(true)
+    await manager.confirmInstall(third.previewId, 'win-1')
+
+    const catalog = await manager.listCatalog()
+    expect(catalog).toHaveLength(1)
+    expect(catalog).toMatchObject([{ id: first.pluginId, sourceUrl: encodedArchiveUrl }])
+    expect(downloadSpy.mock.calls.map(([url]) => url)).toEqual([plainUrl, encodedRepoUrl, encodedArchiveUrl])
+  })
+
   it('installs a local plugin package, projects skills and MCP servers with final paths, toggles enabled, clears data, and uninstalls cleanly', async () => {
     const sourcePkg = path.join(tempRoot, 'source-acme')
     createSamplePackage(sourcePkg, { version: '1.0.0' })
@@ -1786,7 +1941,16 @@ describe('PluginManagerService (SQLite integration)', () => {
       await failed
     }
     expect(broadcastSpy.mock.calls.filter(([event]) => event === 'plugin.storage_cleared')).toEqual([
-      ['plugin.storage_cleared', { pluginId, scope: 'data', generation: fresh.generation + 1 }]
+      [
+        'plugin.storage_cleared',
+        expect.objectContaining({
+          pluginId,
+          scope: 'data',
+          generation: fresh.generation + 1,
+          cacheEpoch: expect.any(Number),
+          bootId: expect.any(String)
+        })
+      ]
     ])
     const afterFailure = await pluginHandlers['plugin.settings.get']({ pluginId }, ctx)
     await pluginHandlers['plugin.settings.set']({ ...edit, generation: afterFailure.generation }, ctx)
