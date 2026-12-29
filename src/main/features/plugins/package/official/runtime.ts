@@ -1,16 +1,34 @@
 import { createHash } from 'node:crypto'
 
+import { app } from 'electron'
+
 import { application } from '@application'
 import * as server from '@cherrystudio/plugin-sdk/server'
-import { getBuiltinServerPlugins, officialServerBinding } from '@main/services/plugins/registerBuiltinPlugins'
 import { instantiatePluginModule } from '@shared/utils/officialPluginModule'
 import type { SurfaceWorkers } from '@shared/utils/pluginSurfaces'
 
-import { namespace } from './contracts'
-import { linkPluginEntry, serverHostModules } from './link'
-import type { VerifiedPackage } from './OfficialPluginClient'
+import { catalog, namespace } from './contracts'
+import { linkOfficialServer, serverHostModules } from './link'
+import { OfficialPluginClient, type OfficialHost, type VerifiedPackage } from './OfficialPluginClient'
+import { pinnedCatalogKey } from './trust'
 
 const modules = new Map(Object.entries(serverHostModules))
+
+export function officialHost(): OfficialHost | undefined {
+  const platform = catalog.shape.releases.element.shape.platform.safeParse(process.platform + '-' + process.arch)
+  if (!platform.success || platform.data === 'universal') return
+  return {
+    platform: platform.data,
+    channel: 'stable',
+    cherry: app.getVersion(),
+    sdk: '1.0.0'
+  }
+}
+
+export function createOfficialClient() {
+  const host = officialHost()
+  return host && new OfficialPluginClient(pinnedCatalogKey(), host)
+}
 
 /** Only trusted bootstrap can approve a reviewed archive for the renderer's Worker environment. */
 export async function prepareOfficialServer(
@@ -21,12 +39,9 @@ export async function prepareOfficialServer(
 ) {
   signal.throwIfAborted()
   const { pluginId, version, extension } = pkg.archive.manifest
-  const bind = officialServerBinding(pluginId, getBuiltinServerPlugins())
-  if (!extension.native.server || extension.native.ui) throw new Error('Expected server-only package')
   if (createHash('sha512').update(pkg.bytes).digest('hex') !== pkg.archive.digest) throw new Error('Package changed')
   const files = pkg.archive.files
-  const source = new TextDecoder().decode(files[extension.native.server.slice(2)])
-  const entry = linkPluginEntry(source, 'server')
+  const entry = linkOfficialServer(pkg.archive)
   const mod = instantiatePluginModule(entry, modules) as server.ServerPluginModule
   if (!server.isDefinedServerPlugin(mod) || mod.id !== pluginId || mod.version !== version)
     throw new Error('Unexpected server identity')
@@ -48,5 +63,5 @@ export async function prepareOfficialServer(
         }
     }
   }
-  return application.get('PluginRegistryService').preparePlugin(bind(mod), generation, signal, pages, workers)
+  return application.get('PluginRegistryService').preparePlugin(mod, generation, signal, pages, workers)
 }

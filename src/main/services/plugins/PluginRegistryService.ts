@@ -52,6 +52,7 @@ import { HookRegistry } from './HookRegistry'
 import { createHostApiDispatcher } from './host/hostApi'
 import type { HostApiIpcCaller, HostApiIpcRequest, ResolvedPluginCaller } from './host/ipcTransport'
 import type { HostApiCallResponse } from './host/runtime'
+import { pluginPaths } from './pluginPaths'
 import {
   PLUGIN_MEMORY_CACHE_MAX_ENTRIES,
   PLUGIN_PERSIST_CACHE_FILE,
@@ -247,15 +248,24 @@ export class PluginRegistryService extends BaseService {
       const state = await this.activatePlugin(id)
       signal.throwIfAborted()
       if (state.runtimeState !== 'activating') throw new Error(state.lastError ?? 'Preparation interrupted')
+      const assertReady = () => {
+        const session = record.activeSession
+        if (
+          this.plugins.get(id) !== record ||
+          record.runtimeState !== 'activating' ||
+          record.generation !== generation ||
+          !session
+        )
+          throw new Error('Stale server registration')
+        if (session.surfaces?.declaration.versionControl && !session.rpc)
+          throw new Error('Missing version control RPC router')
+      }
+      // The package can release its router while the manager commits the installation.
+      assertReady()
       return {
         publish: () => {
           signal.throwIfAborted()
-          if (
-            this.plugins.get(id) !== record ||
-            record.runtimeState !== 'activating' ||
-            record.generation !== generation
-          )
-            throw new Error('Stale server registration')
+          assertReady()
           record.staged = false
           this.publishActivation(record)
         },
@@ -813,11 +823,7 @@ export class PluginRegistryService extends BaseService {
       cache,
       storage: this.createStorageHandle(pluginId, unavailable),
       secrets: this.createSecretsHandle(pluginId, unavailable),
-      paths: {
-        cache: application.getPath('feature.plugins.cache', pluginId),
-        data: application.getPath('feature.plugins.data', pluginId),
-        userAssets: application.getPath('feature.plugins.user_assets', pluginId)
-      },
+      paths: pluginPaths(pluginId),
       system: {
         shellEnv: async (signal) => {
           if (unavailable()) {

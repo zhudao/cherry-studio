@@ -95,7 +95,7 @@ sequenceDiagram
 
 按交互归属选择展示方式。宿主在插槽中渲染紧凑值和 GenUI 文档。隔离 WebView 承载完整页面。两者使用相同范围内的业务事实。
 
-[Web Worker 提案](../../proposed/architecture/2026-12-27-plugin-slot-web-worker.md)允许获准的插件根据局部手势更新顶部操作或摘要。下文保留已实现的路径。宿主仍负责插槽注册、渲染和动作校验。仅获准运行服务端或页面的插件没有启动 Worker 的权限。
+获准的插件还可以通过 [Web Worker](2026-12-27-plugin-slot-web-worker.md) 根据局部手势更新动态顶部操作或摘要。宿主仍负责插槽注册、渲染和动作校验。仅获准运行服务端或页面的插件没有启动 Worker 的权限。
 
 ```mermaid
 flowchart TD
@@ -125,7 +125,9 @@ flowchart TD
 
 ## 兼容性与迁移
 
-GitHub 仍以内置插件交付。[隔离试跑](../../../../docs/dev/references/plugin/README.md#run-the-packaged-github-trial) 省去内置注册，安装校验过的独立包，验证每项贡献只有一个所有者。包校验和服务端信任规则继续生效。不支持的入口不能回退到宿主执行。切换默认路径前仍需验证试跑范围之外的行为一致性。
+首次交付时 GitHub 为内置插件。[隔离试跑](../../../../docs/dev/references/plugin/README.md#run-the-packaged-github-trial)省去内置注册，安装校验过的独立包。包校验和服务端信任规则继续生效。不支持的入口不能回退到宿主执行。
+
+[宿主扩展协议](2026-12-28-plugin-host-extensions.md)将 GitHub 从静态注册改为手动安装，并调整打包声明到插槽的映射。本决策继续约束激活、限定范围的读取、动作校验、页面隔离和已受理的任务。
 
 ## 后果
 

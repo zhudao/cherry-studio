@@ -95,7 +95,7 @@ The [official platform](2026-12-18-official-plugin-distribution-and-server.md) r
 
 The interaction owner determines presentation. The host renders compact values and GenUI documents inside its slots. An isolated WebView owns a complete page. Both consume the same scoped facts.
 
-The [Web Worker proposal](../../proposed/architecture/2026-12-27-plugin-slot-web-worker.md) extends how an approved plugin can update a header or summary after a local gesture. The paths below remain the implemented baseline. The host still owns slot registration, rendering and action checks. Approval for a server or page alone gives no permission to run a Worker.
+An approved plugin can also update a dynamic header or summary after a local gesture through a [Web Worker](2026-12-27-plugin-slot-web-worker.md). The host still owns slot registration, rendering and action checks. Approval for a server or page alone gives no permission to run a Worker.
 
 ```mermaid
 flowchart TD
@@ -125,7 +125,9 @@ flowchart TD
 
 ## Compatibility and migration
 
-GitHub still ships built in. The [isolated trial](../../../../docs/dev/references/plugin/README.md#run-the-packaged-github-trial) omits that registration, installs the verified package and exercises one owner per contribution. Package and server trust checks remain in force. Unsupported entries cannot fall back to host execution. Changing the default requires parity beyond this trial.
+At initial delivery, GitHub shipped built in. The [isolated trial](../../../../docs/dev/references/plugin/README.md#run-the-packaged-github-trial) omitted that registration and installed the verified package. Package and server trust checks remain in force. Unsupported entries cannot fall back to host execution.
+
+The [host extension contract](2026-12-28-plugin-host-extensions.md) replaces static GitHub registration with manual installation and revises the mapping of declarations to slots. This decision continues to govern activation, scoped reads, action checks, isolated pages and accepted work.
 
 ## Consequences
 
